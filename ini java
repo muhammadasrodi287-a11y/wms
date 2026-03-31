@@ -1,0 +1,78 @@
+let scanTimeout;
+let scanCount = 0;
+
+document.addEventListener('DOMContentLoaded', function() {
+    const scanInput = document.getElementById('scanInput');
+    const resultDiv = document.getElementById('scanResult');
+    const periodSelect = document.getElementById('periodSelect');
+    
+    if (scanInput) {
+        // Fokus otomatis ke input scan
+        scanInput.focus();
+        
+        scanInput.addEventListener('input', function(e) {
+            clearTimeout(scanTimeout);
+            const code = e.target.value.trim();
+            
+            if (code.length >= 3) {
+                scanTimeout = setTimeout(() => processScan(code), 300);
+            }
+        });
+        
+        scanInput.addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const code = e.target.value.trim();
+                if (code) {
+                    processScan(code);
+                }
+            }
+        });
+    }
+});
+
+async function processScan(code) {
+    const period = document.getElementById('periodSelect')?.value || new Date().toISOString().slice(0,7);
+    
+    try {
+        const response = await fetch('/api/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: code, period: period })
+        });
+        
+        const data = await response.json();
+        
+        if (data.success) {
+            showResult(data.message, 'success');
+            document.getElementById('scanInput').value = '';
+            document.getElementById('scanInput').focus();
+            
+            // Update counter
+            scanCount++;
+            document.getElementById('scanCounter') && (document.getElementById('scanCounter').textContent = scanCount);
+        } else {
+            showResult(data.message, 'error');
+        }
+    } catch (error) {
+        showResult('❌ Koneksi error, coba lagi!', 'error');
+    }
+}
+
+function showResult(message, type) {
+    const resultDiv = document.getElementById('scanResult');
+    resultDiv.textContent = message;
+    resultDiv.className = `scan-result ${type === 'success' ? 'bg-success' : 'bg-danger'}`;
+    resultDiv.style.display = 'block';
+    
+    setTimeout(() => {
+        resultDiv.style.display = 'none';
+    }, 3000);
+}
+
+// Auto focus saat halaman stock opname dimuat
+if (window.location.pathname.includes('stock_opname')) {
+    setTimeout(() => {
+        document.getElementById('scanInput').focus();
+    }, 500);
+}

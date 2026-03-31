@@ -1,0 +1,205 @@
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_file
+from models import db, Item, StockOpname, Inbound, Outbound
+from config import Config
+from datetime import datetime
+import io
+import openpyxl
+from openpyxl.styles import Font, PatternFill
+from sqlalchemy import func
+
+app = Flask(__name__)
+app.config.from_object(Config)
+db.init_app(app)
+
+def init_db():
+    with app.app_context():
+        db.create_all()
+        if Item.query.count() == 0:
+            samples = [
+                Item(category='Elektronik', name='Laptop Dell Inspiron', code='LAP001', unit_price=15000000, stock=5),
+                Item(category='Elektronik', name='Mouse Logitech', code='MOU001', unit_price=150000, stock=25),
+                Item(category='Kertas', name='Kertas A4 70gr', code='PAP001', unit_price=75000, stock=100),
+                Item(category='Kertas', name='Kertas F4', code='PAP002', unit_price=85000, stock=50),
+            ]
+            db.session.bulk_save_objects(samples)
+            db.session.commit()
+            print("✅ Database initialized with sample data!")
+
+@app.route('/')
+def dashboard():
+    total_items = Item.query.count()
+    total_stock = db.session.query(func.sum(Item.stock)).scalar() or 0
+    total_value = db.session.query(func.sum(Item.unit_price * Item.stock)).scalar() or 0
+    
+    inbounds = Inbound.query.order_by(Inbound.created_at.desc()).limit(5).all()
+    outbounds = Outbound.query.order_by(Outbound.created_at.desc()).limit(5).all()
+    
+    return render_template('dashboard.html', 
+                         total_items=total_items, 
+                         total_stock=total_stock,
+                         total_value=total_value,
+                         inbounds=inbounds,
+                         outbounds=outbounds)
+
+@app.route('/master')
+def master():
+    items = Item.query.all()
+    return render_template('master.html', items=items)
+
+@app.route('/master/add', methods=['POST'])
+def add_item():
+    code = request.form['code'].strip()
+    if Item.query.filter_by(code=code).first():
+        flash('❌ Kode barang sudah ada!', 'danger')
+        return redirect(url_for('master'))
+    
+    item = Item(
+        category=request.form['category'],
+        name=request.form['name'],
+        code=code,
+        unit_price=float(request.form['unit_price'] or 0),
+        stock=int(request.form['stock'] or 0)
+    )
+    db.session.add(item)
+    db.session.commit()
+    flash('✅ Barang berhasil ditambahkan!', 'success')
+    return redirect(url_for('master'))
+
+@app.route('/stock_opname')
+def stock_opname():
+    current_period = datetime.now().strftime('%Y-%m')
+    return render_template('stock_opname.html', current_period=current_period)
+
+@app.route('/api/scan', methods=['POST'])
+def scan_barcode():
+    data = request.json
+    code = data['code'].strip()
+    period = data.get('period', datetime.now().strftime('%Y-%m'))
+    
+    item = Item.query.filter_by(code=code).first()
+    if not item:
+        return jsonify({'success': False, 'message': f'❌ Barang "{code}" tidak ditemukan di master data'})
+    
+    scan = StockOpname.query.filter_by(period=period, item_code=code).first()
+    if scan:
+        scan.scan_count += 1
+    else:
+        scan = StockOpname(period=period, item_code=code, scan_count=1)
+        db.session.add(scan)
+    
+    db.session.commit()
+    return jsonify({
+        'success': True,
+        'message': f'✅ {item.name} (#{scan.scan_count})',
+        'item': {'code': item.code, 'name': item.name, 'scan_count': scan.scan_count}
+    })
+
+@app.route('/stock_result')
+def stock_result():
+    periods = [p[0] for p in db.session.query(StockOpname.period.distinct()).order_by(StockOpname.period.desc()).all()]
+    period = request.args.get('period')
+    results = []
+    
+    if period and period in periods:
+        results = db.session.query(
+            Item.code,
+            Item.name,
+            Item.stock.label('system_stock'),
+            func.coalesce(func.sum(StockOpname.scan_count), 0).label('physical_stock')
+        ).outerjoin(StockOpname).filter(StockOpname.period == period).group_by(
+            Item.id, Item.code, Item.name, Item.stock
+        ).order_by(Item.code).all()
+    
+    return render_template('stock_result.html', 
+                         periods=periods,
+                         results=results,
+                         selected_period=period)
+
+@app.route('/stock_result/export/<period>')
+def export_stock_result(period):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"Stock_Opname_{period}"
+    
+    headers = ['Kode Barang', 'Nama Barang', 'Stok Sistem', 'Stok Fisik', 'Selisih', 'Status']
+    ws.append(headers)
+    
+    # Style header
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+    for col in range(1, 7):
+        cell = ws.cell(row=1, column=col)
+        cell.font = header_font
+        cell.fill = header_fill
+    
+    # Data
+    results = db.session.query(
+        Item.code, Item.name, Item.stock,
+        func.coalesce(func.sum(StockOpname.scan_count), 0)
+    ).outerjoin(StockOpname).filter(StockOpname.period == period).group_by(
+        Item.id, Item.code, Item.name, Item.stock
+    ).all()
+    
+    for row_data in results:
+        code, name, system_stock, physical_stock = row_data.code, row_data.name, row_data.stock, row_data[3]
+        diff = physical_stock - system_stock
+        status = "✓ Cocok" if diff == 0 else "⚠ Selisih" if abs(diff) < 5 else "❌ Besar"
+        ws.append([code, name, system_stock, physical_stock, diff, status])
+    
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    
+    return send_file(output, 
+                    as_attachment=True, 
+                    download_name=f'stock_opname_{period}.xlsx',
+                    mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+@app.route('/inbound', methods=['GET', 'POST'])
+def inbound():
+    if request.method == 'POST':
+        code = request.form['code'].strip()
+        qty = int(request.form['quantity'])
+        item = Item.query.filter_by(code=code).first()
+        
+        if item:
+            item.stock += qty
+            inbound = Inbound(item_code=code, quantity=qty)
+            db.session.add(inbound)
+            db.session.commit()
+            flash(f'✅ Penerimaan {qty:,} {item.name} berhasil!', 'success')
+        else:
+            flash('❌ Kode barang tidak ditemukan!', 'danger')
+        return redirect(url_for('inbound'))
+    
+    inbounds = Inbound.query.order_by(Inbound.created_at.desc()).limit(10).all()
+    return render_template('inbound.html', inbounds=inbounds)
+
+@app.route('/outbound', methods=['GET', 'POST'])
+def outbound():
+    if request.method == 'POST':
+        code = request.form['code'].strip()
+        qty = int(request.form['quantity'])
+        item = Item.query.filter_by(code=code).first()
+        
+        if item:
+            if item.stock >= qty:
+                item.stock -= qty
+                outbound = Outbound(item_code=code, quantity=qty)
+                db.session.add(outbound)
+                db.session.commit()
+                flash(f'✅ Pengeluaran {qty:,} {item.name} berhasil!', 'success')
+            else:
+                flash(f'❌ Stok {item.name} tidak mencukupi! (Tersedia: {item.stock})', 'danger')
+        else:
+            flash('❌ Kode barang tidak ditemukan!', 'danger')
+        return redirect(url_for('outbound'))
+    
+    outbounds = Outbound.query.order_by(Outbound.created_at.desc()).limit(10).all()
+    return render_template('outbound.html', outbounds=outbounds)
+
+if __name__ == '__main__':
+    init_db()
+    print("🚀 WMS Server berjalan di http://0.0.0.0:5000")
+    print("📱 Akses dari HP/Laptop lain menggunakan IP komputer Anda:5000")
+    app.run(host='0.0.0.0', port=5000, debug=True)
